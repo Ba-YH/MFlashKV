@@ -15,7 +15,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 
 | Initiator | Data path | Public API |
 |---|---|---|
-| [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [io.hpp](include/mflashkv/io.hpp) |
+| [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2 or InfiniBand. | [io.hpp](include/mflashkv/io.hpp) |
 | [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [io.hpp](include/mflashkv/io.hpp) |
 | [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [ascend.hpp](include/mflashkv/ascend.hpp) |
@@ -49,7 +49,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 |---|---|---|
 | [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Hopper or newer GPU | `make -j lru-cuda` |
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
-| CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
+| CUDA with RoCE or InfiniBand | Linux x86-64, Ampere or newer GPU, RoCEv2 or InfiniBand NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4 or later, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
@@ -92,7 +92,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
    With `BUILD=DIR`, `make cuda` writes its library and examples to `DIR`, and `make cuda-local` writes them to `DIR/cuda-local`.
 
-2. On the SSD host, load the DRAM-backed target with its local HCA and RoCEv2 GID index. Export the endpoint and copy it to `$RUN_DIRECTORY/target.bin` on the initiator. For an HBM-backed target, follow the [HBM setup](target/README.md#verbs-target-with-hbm).
+2. On the SSD host, load the DRAM-backed target with its local HCA and GID index. For RoCEv2, select the appropriate GID index on each host. For InfiniBand, set both GID indices to 0 and use ports in the same subnet. CUDA addresses the peer by LID. Export the endpoint and copy it to `$RUN_DIRECTORY/target.bin` on the initiator. For an HBM-backed target, follow the [HBM setup](target/README.md#verbs-target-with-hbm).
 
    ```sh
    make target TRANSPORT=verbs
@@ -119,7 +119,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA links and RDMA links on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RDMA options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 

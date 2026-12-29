@@ -77,7 +77,7 @@ static unsigned int port=1,path_mtu,traffic_class;
 module_param(port,uint,0400);
 module_param(path_mtu,uint,0400);
 module_param(traffic_class,uint,0400);
-MODULE_PARM_DESC(path_mtu,"RoCE path MTU limit in bytes; 0 uses the port active MTU");
+MODULE_PARM_DESC(path_mtu,"RDMA path MTU limit in bytes; 0 uses the port active MTU");
 static unsigned int rd_atomic=16;
 module_param(rd_atomic,uint,0400);
 MODULE_PARM_DESC(rd_atomic,"Outstanding RDMA READ/ATOMIC per QP, responder and requester (1..16); the GPU side must use the same value");

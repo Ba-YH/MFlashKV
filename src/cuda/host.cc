@@ -257,16 +257,22 @@ static void configure_nic(LinkResources* r, RdmaQueue& backend, uint32_t path_mt
     memcpy(r->self.gid, gid.raw, 16);
     VerbsAttribute<doca_verbs_ah_attr, doca_verbs_ah_attr_destroy> ah;
     verbs_checked(doca_verbs_ah_attr_create(c->verbs, &ah.value));
-    const uint8_t ipv4_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255};
-    const bool ipv4 = !memcmp(r->peer.gid, ipv4_prefix, sizeof(ipv4_prefix));
-    doca_verbs_gid remote_gid{};
-    memcpy(remote_gid.raw, r->peer.gid, 16);
-    verbs_checked(doca_verbs_ah_attr_set_addr_type(ah.value, ipv4 ? DOCA_VERBS_ADDR_TYPE_IPv4
-                                                                  : DOCA_VERBS_ADDR_TYPE_IPv6));
-    verbs_checked(doca_verbs_ah_attr_set_gid(ah.value, remote_gid));
-    verbs_checked(doca_verbs_ah_attr_set_sgid_index(ah.value, nic_options.gid_index));
-    verbs_checked(doca_verbs_ah_attr_set_hop_limit(ah.value, 64));
-    verbs_checked(doca_verbs_ah_attr_set_traffic_class(ah.value, c->options.traffic_class));
+    if (c->lid) {
+        verbs_checked(doca_verbs_ah_attr_set_addr_type(ah.value, DOCA_VERBS_ADDR_TYPE_IB_NO_GRH));
+        verbs_checked(doca_verbs_ah_attr_set_dlid(ah.value, r->peer.lid));
+        verbs_checked(doca_verbs_ah_attr_set_sl(ah.value, 0));
+    } else {
+        const uint8_t ipv4_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255};
+        const bool ipv4 = !memcmp(r->peer.gid, ipv4_prefix, sizeof(ipv4_prefix));
+        doca_verbs_gid remote_gid{};
+        memcpy(remote_gid.raw, r->peer.gid, 16);
+        verbs_checked(doca_verbs_ah_attr_set_addr_type(ah.value, ipv4 ? DOCA_VERBS_ADDR_TYPE_IPv4
+                                                                      : DOCA_VERBS_ADDR_TYPE_IPv6));
+        verbs_checked(doca_verbs_ah_attr_set_gid(ah.value, remote_gid));
+        verbs_checked(doca_verbs_ah_attr_set_sgid_index(ah.value, nic_options.gid_index));
+        verbs_checked(doca_verbs_ah_attr_set_hop_limit(ah.value, 64));
+        verbs_checked(doca_verbs_ah_attr_set_traffic_class(ah.value, c->options.traffic_class));
+    }
     verbs_checked(doca_verbs_qp_attr_set_ah_attr(a, ah.value));
     verbs_checked(doca_verbs_qp_attr_set_next_state(a, DOCA_VERBS_QP_STATE_RTR));
     // DOCA encodes the five path MTUs as log2(bytes / 256).
@@ -460,6 +466,10 @@ int create_context(const ContextOptions& options, IoContext** out) {
         detail::require(c->nic, ENODEV);
         ibv_port_attr port{};
         detail::require(!ibv_query_port(c->nic, backend.port, &port));
+        if (port.link_layer == IBV_LINK_LAYER_INFINIBAND) {
+            detail::require(port.lid != 0, EADDRNOTAVAIL);
+            c->lid = port.lid;
+        }
         const uint32_t active_mtu = 128U << port.active_mtu;
         c->max_path_mtu = backend.path_mtu ? std::min(active_mtu, backend.path_mtu) : active_mtu;
         detail::VerbsAttribute<doca_verbs_device_attr, doca_verbs_device_attr_free> caps;
@@ -487,6 +497,8 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         return -EINVAL;
     if (c->closing)
         return -ESHUTDOWN;
+    if ((c->lid == 0) != (options.endpoint.lid == 0))
+        return -EINVAL;
     DeviceLink initial{};
     initial.transport = LinkTransport::RoCE;
     if (int rc = detail::import_endpoint(options, initial))
@@ -502,6 +514,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         r->id = c->next_link_id++;
         r->peer.qpn = options.endpoint.qpn;
         memcpy(r->peer.gid, options.endpoint.gid, 16);
+        r->peer.lid = options.endpoint.lid;
         c->links.push_back(std::move(owner)); // ledger owns every subsequent allocation
         detail::checked(c, cudaSetDevice(c->options.gpu));
         detail::RdmaQueue backend{};
@@ -548,6 +561,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         peer->qid = options.endpoint.qid;
         peer->qpn = r->self.qpn;
         memcpy(peer->gid, r->self.gid, 16);
+        peer->lid = c->lid;
         return 0;
     } catch (int rc) {
         c->closing = true;

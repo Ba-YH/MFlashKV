@@ -37,6 +37,7 @@ struct HostMapping {
 struct NicPeer {
     uint32_t qpn = 0;
     uint8_t gid[16]{};
+    uint16_t lid = 0;
 };
 
 struct LinkResources {
@@ -50,7 +51,7 @@ struct LinkResources {
     doca_verbs_qp* qp = nullptr;
     doca_verbs_cq* cq = nullptr;
     NicPeer self{}, peer{};
-    // RoCE links reference shared pages. Local links own the mapped ranges.
+    // RDMA links reference shared pages. Local links own the mapped ranges.
     struct Mapping {
         void* host;
         uint32_t bytes;
@@ -75,6 +76,7 @@ struct IoContext {
     doca_verbs_pd* verbs_pd = nullptr;
     // Borrowed ibverbs views; their owners are the DOCA objects above.
     ibv_context* nic = nullptr;
+    uint16_t lid = 0; // Nonzero for same-subnet InfiniBand.
     uint32_t max_path_mtu = 0;
     bool ooo_reads = false;
     ibv_pd* pd = nullptr;
