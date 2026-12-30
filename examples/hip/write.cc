@@ -3,8 +3,8 @@
 using namespace mflashkv;
 
 int main(int argc, char** argv) {
-    const bool local = argc == 7 && !std::strcmp(argv[1], "--local");
-    if (argc != 6 && !local) {
+    const bool local = argc > 1 && !std::strcmp(argv[1], "--local");
+    if (argc != (local ? 7 : 6)) {
         std::fprintf(stderr, "Usage: write RUN_DIRECTORY GPU HCA BLOCK_ID INPUT_FILE\n"
                              "       write --local GPU INDEX QID BLOCK_ID INPUT_FILE\n");
         return 2;
@@ -21,10 +21,7 @@ int main(int argc, char** argv) {
             source.bad())
             throw std::runtime_error("INPUT_FILE must contain exactly 4096 bytes");
 
-        if (local)
-            session.open_local(argv);
-        else
-            session.open(argv);
+        session.open(argv, local);
         example::check(
             hipMemcpyAsync(session.page, block, sizeof(block), hipMemcpyHostToDevice, session.stream));
         session.run(Operation::Write);

@@ -13,7 +13,9 @@
 #include "mflashkv/local_uapi.h"
 
 static volatile sig_atomic_t stopping;
-static void stop_signal(int) { stopping = 1; }
+static void stop_signal(int) {
+    stopping = 1;
+}
 static bool hip_ok(hipError_t status, const char* operation) {
     if (status == hipSuccess)
         return true;
@@ -47,7 +49,7 @@ static int number(const char* text, int maximum) {
     return int(value);
 }
 int main(int argc, char** argv) {
-    const size_t bytes = MFLASHKV_HBM_BYTES;
+    size_t total = 0;
     static void* buffers[MFLASHKV_QPS];
     static bool selected[MFLASHKV_QPS];
     static mflashkv_request request;
@@ -67,7 +69,7 @@ int main(int argc, char** argv) {
             return 2;
         selected[qid - 1] = true;
     }
-    struct sigaction action {};
+    struct sigaction action{};
     action.sa_handler = stop_signal;
     sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, nullptr);
@@ -105,15 +107,33 @@ int main(int argc, char** argv) {
             h.dma_buf_fd = -1;
             if (stopping)
                 goto cleanup;
+            request = {};
+            request.index = index;
+            request.qid = h.qid;
+            if (ioctl(fd, MFLASHKV_QUERY, &request)) {
+                std::perror("query HBM geometry");
+                goto cleanup;
+            }
+            const auto& e = request.endpoint;
+            const unsigned depth = e.depth;
+            if (e.abi != MFLASHKV_ABI || e.buffer_kind != MFLASHKV_BUFFER_HBM || e.buffer_slots != depth ||
+                (depth != 256 && depth != 512 && depth != 1024 && depth != 2048)) {
+                std::fprintf(stderr, "unsupported HBM geometry for QID %u\n", h.qid);
+                goto cleanup;
+            }
+            const size_t bytes = MFLASHKV_HBM_BYTES(depth);
+            const size_t queue_bytes = MFLASHKV_QUEUE_BYTES(depth);
             if (!hip_ok(hipMalloc(&buffers[i], bytes), "hipMalloc") ||
-                !hip_ok(hipMemset(buffers[i], 0, MFLASHKV_QUEUE_BYTES), "initialize SQ/CQ") ||
-                !hip_ok(hipMemset(static_cast<char*>(buffers[i]) + MFLASHKV_QUEUE_BYTES, 0xa5, MFLASHKV_DATA_BYTES),
-                        "initialize HBM data") ||
+                !hip_ok(hipMemset(buffers[i], 0, queue_bytes), "initialize SQ/CQ") ||
+                !hip_ok(
+                    hipMemset(static_cast<char*>(buffers[i]) + queue_bytes, 0xa5, MFLASHKV_DATA_BYTES(depth)),
+                    "initialize HBM data") ||
                 !hip_ok(hipDeviceSynchronize(), "initialize synchronization"))
                 goto cleanup;
             /* The runtime exports the whole allocation, which it may have rounded up.
-             * The target uses the first MFLASHKV_HBM_BYTES of the DMA-BUF. */
-            if (hsa_amd_portable_export_dmabuf(buffers[i], bytes, &h.dma_buf_fd, &offset) != HSA_STATUS_SUCCESS ||
+             * The target uses this QID's layout at offset zero. */
+            if (hsa_amd_portable_export_dmabuf(buffers[i], bytes, &h.dma_buf_fd, &offset) !=
+                    HSA_STATUS_SUCCESS ||
                 offset) {
                 std::fprintf(stderr, "export GPU DMA-BUF failed or is not at the start of its buffer\n");
                 if (h.dma_buf_fd >= 0)
@@ -125,9 +145,10 @@ int main(int argc, char** argv) {
             if (!ok)
                 goto cleanup;
             bound = true;
+            total += bytes;
             ++count;
         }
-    std::printf("HBM READY: gpu=%d index=%d buffers=%u bytes=%zu export=hip\n", gpu, index, count, count * bytes);
+    std::printf("HBM READY: gpu=%d index=%d buffers=%u bytes=%zu export=hip\n", gpu, index, count, total);
     std::fflush(stdout);
     result = 0;
     while (!stopping) {

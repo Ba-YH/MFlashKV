@@ -25,7 +25,7 @@ else ifeq ($(LOCAL_ONLY),1)
 override BUILD := $(BUILD)/hip-local
 endif
 # Keep the public layout and SDK headers in sync with every caller.
-override CPPFLAGS += -I$(ROOT)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
+override CPPFLAGS += -DMFLASHKV_BACKEND_HIP -I$(ROOT)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 # rocm-xio's device code is linked into the kernels at the final link (-fgpu-rdc).
 HIPFLAGS := -x hip -std=c++17 -O2 -Wall -Wextra -fPIC -fgpu-rdc $(addprefix --offload-arch=,$(ARCH)) -MMD -MP
 OBJECTS := $(addprefix $(BUILD)/,local_host.o batch_kernels.o)
@@ -38,7 +38,7 @@ HOST_LIBS := $(XIO_LIB) $(XIO_LIBS)
 OBJECTS += $(BUILD)/host.o
 endif
 
-EXAMPLES := $(addprefix $(BUILD)/,read write local_latency)
+EXAMPLES := $(addprefix $(BUILD)/,read write)
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_hip.a $(EXAMPLES)

@@ -1,5 +1,5 @@
 #pragma once
-#include "mflashkv/hip.hpp"
+#include "mflashkv/io.hpp"
 #include <hip/hip_runtime.h>
 #include <charconv>
 #include <cstdio>
@@ -10,7 +10,6 @@
 
 namespace example {
 using namespace mflashkv;
-namespace io = mflashkv::hip;
 
 inline void check(int rc, const char* call) {
     if (rc)
@@ -39,94 +38,90 @@ struct Session {
     Input input{};
     Input* device = nullptr;
     uint8_t* page = nullptr;
-    io::IoContext* context = nullptr;
-    io::IoLink link;
-    io::IoBuffer buffer;
-    hipStream_t stream = nullptr;
+    IoContext* context = nullptr;
+    IoLink link;
+    IoBuffer buffer;
+    Stream stream = nullptr;
 
-    // Both commands accept --local GPU INDEX QID BLOCK_ID to claim a queue of a target on this host.
-    void open_local(char** argv) {
-        uint64_t block_id;
-        const char* end = argv[5] + std::strlen(argv[5]);
-        const auto parsed = std::from_chars(argv[5], end, block_id);
+    template <class T> static T number(const char* text) {
+        const char* end = text + std::strlen(text);
+        T value;
+        const auto parsed = std::from_chars(text, end, value);
         if (parsed.ec != std::errc{} || parsed.ptr != end)
-            throw std::runtime_error("BLOCK_ID must be an unsigned decimal block number");
-        io::LocalLinkOptions options;
-        options.gpu = std::stoi(argv[2]);
-        options.index = std::stoul(argv[3]);
-        options.qid = std::stoul(argv[4]);
-        check(io::open_local_link(options, &link), "open_local_link");
-        check(hipMalloc(&page, kBlockBytes));
-        check(hipMalloc(&device, sizeof(Input)));
-        input.request = {block_id, page, 0};
-        input.count = 1;
-        input.batch = {link.device, {&device->request, &device->count, 1}, &device->result};
-        check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-        check(hipMemcpyAsync(device, &input, sizeof(input), hipMemcpyHostToDevice, stream));
+            throw std::runtime_error(std::string("Invalid decimal number: ") + text);
+        return value;
     }
 
-#ifdef MFLASHKV_HIP_LOCAL_ONLY
-    void open(char**) {
-        throw std::runtime_error("Use --local with the local-only build");
-    }
-#else
-    // Both commands start with RUN_DIRECTORY GPU HCA BLOCK_ID.
-    void open(char** argv) {
+#ifndef MFLASHKV_HIP_LOCAL_ONLY
+    void open_roce(char** argv) {
         const std::string dir = argv[1];
-        uint64_t block_id;
-        const char* end = argv[4] + std::strlen(argv[4]);
-        const auto parsed = std::from_chars(argv[4], end, block_id);
-        if (parsed.ec != std::errc{} || parsed.ptr != end)
-            throw std::runtime_error("BLOCK_ID must be an unsigned decimal block number");
-        io::ContextOptions options;
-        options.gpu = std::stoi(argv[2]);
+        ContextOptions options;
+        options.gpu = number<int>(argv[2]);
         options.hca = argv[3];
-        check(io::create_context(options, &context), "create_context");
+        check(create_context(options, &context), "create_context");
 
-        io::LinkOptions remote;
+        LinkOptions remote;
         std::ifstream target(dir + "/target.bin", std::ios::binary);
         if (!target.read(reinterpret_cast<char*>(&remote.endpoint), sizeof(remote.endpoint)))
             throw std::runtime_error("Cannot read " + dir + "/target.bin");
         mflashkv_endpoint peer{};
-        check(io::prepare_link(context, remote, &link, &peer), "prepare_link");
+        check(prepare_link(context, remote, &link, &peer), "prepare_link");
         save(dir + "/peer.bin", &peer, sizeof(peer));
         std::fprintf(stderr, "Connect peer.bin on the target, then press Enter.\n");
         if (std::getchar() == EOF)
             throw std::runtime_error("Missing target connection acknowledgement");
-        check(io::activate_link(&link), "activate_link");
+        check(activate_link(&link), "activate_link");
 
         check(hipMalloc(&page, kBlockBytes));
-        check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+        check(register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+    }
+#endif
+
+    void open(char** argv, bool local) {
+        const auto block_id = number<uint64_t>(argv[local ? 5 : 4]);
+        if (local) {
+            LocalLinkOptions options;
+            options.gpu = number<int>(argv[2]);
+            options.index = number<uint32_t>(argv[3]);
+            options.qid = number<uint32_t>(argv[4]);
+            check(open_local_link(options, &link), "open_local_link");
+            check(hipMalloc(&page, kBlockBytes));
+        } else {
+#ifdef MFLASHKV_HIP_LOCAL_ONLY
+            throw std::runtime_error("Use --local with the local-only build");
+#else
+            open_roce(argv);
+#endif
+        }
         check(hipMalloc(&device, sizeof(Input)));
-        input.request = {block_id, buffer.view.address, buffer.view.lkey};
+        input.request = {block_id, page, buffer.view.lkey};
         input.count = 1;
         input.batch = {link.device, {&device->request, &device->count, 1}, &device->result};
         check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         check(hipMemcpyAsync(device, &input, sizeof(input), hipMemcpyHostToDevice, stream));
     }
-#endif
 
     void run(Operation op) {
-        int rc = io::submit_batches(&device->batch, 1, stream, op);
+        int rc = submit_batches(&device->batch, 1, stream, op);
         if (!rc)
-            rc = io::finish_batches(&device->batch, 1, stream);
+            rc = finish_batches(&device->batch, 1, stream);
         check(rc, "submit/finish");
-        check(hipMemcpyAsync(&input.result, &device->result, sizeof(IoStatus), hipMemcpyDeviceToHost,
-                             stream));
+        check(
+            hipMemcpyAsync(&input.result, &device->result, sizeof(IoStatus), hipMemcpyDeviceToHost, stream));
         check(hipStreamSynchronize(stream));
         if (input.result.code != IoCode::Success)
             throw std::runtime_error("I/O failed, IoCode=" + std::to_string(unsigned(input.result.code)));
     }
 
     int close(int exit_code) {
-        // Isolate the QP and release its registrations before freeing caller memory.
+        // Close the local claim or the RoCE context before freeing caller memory.
         int rc;
 #ifndef MFLASHKV_HIP_LOCAL_ONLY
         if (context)
-            rc = io::close_context(&context);
+            rc = close_context(&context);
         else
 #endif
-            rc = io::close_link(&link);
+            rc = close_link(&link);
         if (rc) {
             std::fprintf(stderr, "close: %s\n", std::strerror(-rc));
             return 1;

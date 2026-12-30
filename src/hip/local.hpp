@@ -1,14 +1,9 @@
 #pragma once
-// Device-side transport of a local link: the lanes own one NVMe queue pair of a
-// target on the same host. The SQ, the CQ, the DRAM staging slots and the SSD's
-// doorbell page are target memory mapped into the GPU's address space.
+// One block drives a local NVMe queue pair with DRAM or HBM staging.
 #include "lanes.hpp"
-#include "mflashkv/hip_link.hpp"
+#include "link.hpp"
 
-namespace mflashkv::hip::detail {
-// Lanes of a finish block once the process has opened a local link: 16 groups of
-// kLanes, each copying one staging slot at a time.
-inline constexpr uint32_t kFinishLanes = 16 * kLanes;
+namespace mflashkv::detail {
 __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
     return reinterpret_cast<uint8_t*>(q->remote.memory.data.addr) + size_t(slot) * kBlockBytes;
 }
@@ -65,7 +60,8 @@ __device__ inline bool submit_local(DeviceLink* q, const Lanes& L, Operation op,
     for (uint32_t i = L.rank; i < n; i += L.size) {
         nvme::Command cmd{};
         nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, nvme::advance_cid(cid, i), nv.nsid,
-                      q->remote.memory.data_dma[i], nv.first_block + req[i].block_id, kBlockBytes / nv.lba_bytes);
+                      q->remote.memory.data_dma[i], nv.first_block + req[i].block_id,
+                      kBlockBytes / nv.lba_bytes);
         sq[nvme::ring_advance(sq_tail, i, nv.depth)] = cmd;
         results[i] = {IoCode::Pending, 0, 0, 0};
     }
@@ -99,7 +95,7 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const S
     if (!L.rank)
         L.shared->errors = 0;
     sync();
-    uint32_t completed = 0;
+    uint32_t completed = 0, counted_errors = 0;
     while (completed < wave.count) {
         if (bcast(L, now_ns(q->wall_clock_hz)) > wave.deadline_ns)
             return WaveResult::TransportError;
@@ -144,9 +140,8 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const S
         if (any(L, bad))
             return WaveResult::TransportError;
         if (read) {
-            // Each group of kLanes lanes copies one page at a time, so a block of
-            // kFinishLanes copies kFinishLanes / kLanes pages at once.
-            const uint32_t groups = L.size / kLanes;
+            // Sixteen independent groups each copy one successful page at a time.
+            constexpr uint32_t groups = kFinishThreads / kLanes;
             const Lanes page{L.rank % kLanes, kLanes, L.shared};
             for (uint32_t pos = L.rank / kLanes; pos < prefix; pos += groups) {
                 const uint64_t entry = cqe_word(cq + (head + pos) % depth);
@@ -162,8 +157,10 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const S
         if (!L.rank) {
             q->state.nvme.cq_head = nvme::ring_advance(head, prefix, depth);
             q->state.nvme.cq_phase = phase ^ (head + prefix >= depth);
-            if (read)
-                q->statistics.data_reads += prefix;
+            if (read && prefix) {
+                q->statistics.data_reads += prefix - (L.shared->errors - counted_errors);
+                counted_errors = L.shared->errors;
+            }
         }
         completed += prefix;
         sync();
@@ -177,4 +174,4 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const S
     sync();
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }
-} // namespace mflashkv::hip::detail
+} // namespace mflashkv::detail

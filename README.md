@@ -11,16 +11,16 @@
 
 [Read the paper (PDF)](docs/MFlashKV-MiniMax.pdf)
 
-MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target owns the controller and exports its queues, data slots and doorbells.
+MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target exports queues, data slots and doorbells.
 
-| Initiator | Data path | Public headers |
+| Initiator | Data path | Public API |
 |---|---|---|
-| [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
-| [AMD HIP](#hip) | HIP kernels drive local NVMe queues directly or RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
-| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
-| [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
+| [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [io.hpp](include/mflashkv/io.hpp) |
+| [AMD HIP](#hip) | HIP kernels drive local NVMe queues directly or use [ROCm XIO](https://github.com/ROCm/rocm-xio) for RoCEv2. | [io.hpp](include/mflashkv/io.hpp) |
+| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
+| [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [ascend.hpp](include/mflashkv/ascend.hpp) |
 
-The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns the payload memory and chooses the link for each request. All backends share the [batch descriptors](include/mflashkv/batch.hpp). CUDA, HIP and MUSA use the same C++ API in `mflashkv`. Ascend provides its URMA API in `mflashkv::ascend`. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## 🔥 News
 
@@ -32,11 +32,14 @@ The application owns payload memory and chooses the link for each request. Every
 
 ## SSD access while the target module is active
 
-The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive control of the selected NVMe controller, creates I/O queues for the initiator and exposes its control interface at `/dev/mflashkv_target`. By default, the target accepts NVMe controllers from any vendor. Use [`vendor_ids`](target/README.md#shared-controller-parameters) to restrict the allowed vendors. Before takeover, unmount filesystems, disable swap on the controller and stop I/O to all its namespaces. Once the native `nvme` driver is unbound, Linux loses block-device access to those namespaces and their filesystems.
+The `mflashkv_target.ko` kernel module runs on the SSD host and exposes `/dev/mflashkv_target`.
 
-**Taking over the controller preserves the data on the SSD.** Module startup and shutdown reinitialize the controller and its in-memory queues without formatting or erasing the media. After a read-only session, stop the target, unload the module and rebind the native driver. Linux can then rediscover the original partitions and mount any previously intact filesystems.
+- **Exclusive (default)** takes control of the selected NVMe controller and creates I/O queues for the initiator. All NVMe vendors are allowed by default. Use [`vendor_ids`](target/README.md#exclusive-controller-parameters) to restrict the allowed vendors. Before takeover, unmount filesystems, disable swap and stop I/O to all its namespaces. Unbinding the native `nvme` driver removes Linux block-device access to the entire controller.
+- **[Shared (experimental)](#shared-local-ssd)** keeps `nvme` bound. CUDA Local borrows its poll queues and reserves one dedicated NVMe partition for raw I/O. Linux continues to serve other partitions through interrupt queues.
 
-**A write overwrites the selected block.** The `write` example bypasses the filesystem and counts 4 KiB blocks from the start of namespace 1. A block can hold file contents, a partition table or filesystem metadata. Overwriting metadata can make the entire filesystem unmountable. Rebinding the driver cannot undo a write. Run the write example on a dedicated offline SSD whose contents you can overwrite. [Target configuration](target/README.md)
+**Exclusive takeover preserves the data on the SSD.** Module startup and shutdown reinitialize the controller and its in-memory queues without formatting or erasing the media. After a read-only session, stop the target, unload the module and rebind the native driver. Linux can then rediscover the original partitions and mount any previously intact filesystems.
+
+**A write overwrites the selected block.** The `write` example bypasses the filesystem. Block zero is the start of namespace 1 in Exclusive mode and the start of the selected partition in Shared mode. Writes can destroy file contents, partition tables or filesystem metadata. Use only disposable storage. [Target configuration](target/README.md)
 
 ## Build
 
@@ -48,22 +51,24 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP local | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, GPU access to the SSD doorbell | `make -j hip-local DEPTH=256` |
-| HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
+| HIP with RoCE | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
-| HIP HBM target | Verbs or local target requirements plus ROCm and `hipcc` | `make target-hbm-hip` |
+| HIP HBM target | Verbs or local target requirements plus ROCm, `hipcc` and the HSA runtime | `make target-hbm-hip` |
+
+For a GPU application, include `<mflashkv/io.hpp>` and link one GPU transport library. The Makefiles select the backend for the library and examples. External callers must use the [same backend and queue depth](API_IOLINK.md#gpu-transport) and rebuild against the new header.
 
 ## CUDA PureLRU
 
-[PureLRU](include/mflashkv/lru/cuda.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
+[PureLRU](include/mflashkv/lru.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
 
 ```sh
 make lru-cuda ARCH=sm_90
 ```
 
-Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv::cuda`.
+Include `<mflashkv/lru.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv`.
 
 1. Create an empty pool with `create_lru`. Use `seed_lru` to describe pages already in memory, in order from least to most recently used.
 2. Call `access_lru` with distinct keys and a device-side count. One cooperative kernel keeps hits in place, assigns missed keys to the oldest unreferenced slots and updates recency in input order. The same CUDA Graph can replay batches of different sizes.
@@ -72,7 +77,9 @@ Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru
 
 ## Examples
 
-Run commands from the repository root. Each example uses controller index 0, queue ID 1, and a zero-based 4 KiB block number in namespace 1. Before loading a target, confirm that `getconf PAGESIZE` reports 4096 on the SSD host, verify `SSD_BDF` and `SSD_SERIAL`, then unbind the offline controller from its native driver and prevent automatic rebinding. Run `target_ctl` with `CAP_SYS_RAWIO` and access to `/dev/mflashkv_target`. Use a fresh, private directory for endpoint files, which contain access keys. [Target configuration](target/README.md)
+Run commands from the repository root. Each example uses target index 0, queue ID 1 and a zero-based 4 KiB block number. Confirm that `getconf PAGESIZE` reports 4096 on the SSD host. Run `target_ctl` with `CAP_SYS_RAWIO` and access to `/dev/mflashkv_target`. Use a fresh, private directory for endpoint files, which contain access keys.
+
+**Exclusive setup only** — verify `SSD_BDF` and `SSD_SERIAL`, then unbind the offline controller from its native driver and prevent automatic rebinding. For [Shared](#shared-local-ssd), leave the driver bound.
 
 ### CUDA
 
@@ -114,7 +121,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `cuda::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA or HIP links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 
@@ -126,19 +133,48 @@ sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queu
 sudo "build/cuda-local/$ARCH/d256/read" --local "$GPU" 0 1 "$BLOCK" output.bin
 ```
 
-For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA. On Ampere and Ada, [HBM reads](API_IOLINK.md#local-ssd) use one extra NVMe read per wave to make incoming writes visible to the GPU. The helper owns the HBM allocation for the session. Close the local links before stopping the target. A closed QID becomes available again when the target is reinitialized.
+For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin`. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA. On Ampere and Ada, [HBM reads](API_IOLINK.md#local-ssd) use one extra NVMe read per wave to make incoming writes visible to the GPU. The helper owns the HBM allocation for the session. Close the local links before stopping the target. With DRAM slots, the QID is reusable once the queue resets successfully on close. With HBM, reinitialize the target first.
 
-An AMD GPU reaches the same target through `hip::open_local_link`. The local-only build needs no rocm-xio. `finish` uses 16 groups of 32 lanes to copy staging slots to the requested addresses.
+#### Shared local SSD
+
+Use x86-64 Linux 5.15 or 6.8 with matching kernel headers, `bpftool` and `/sys/kernel/btf/nvme`. Set `nvme.poll_queues=1` at boot for one link per controller, or request more queues for concurrent links. This setting applies to all controllers using the driver. Leave `nvme.io_queue_depth` at its default of 1024. See [Shared requirements](target/README.md#shared-mode) before setup.
+
+Set `CACHE_DEVICE` to an existing, unused NVMe partition such as `/dev/nvme0n1p2` with a 4 KiB-aligned start. The target rejects whole devices and leaves the partition table unchanged. Keep `nvme` loaded and stop other polling clients on the controller.
+
+Shared uses DRAM slots and the existing CUDA Local API. The example takes a partition-relative 4 KiB block number. Target index 0, QID 1 selects the first poll queue. The query reports the available queue count, native QID, NSID and depth.
 
 ```sh
-ARCH=gfx950  # the GPU's offload architecture
+ARCH=sm_90  # sm_80 for A100, sm_89 for L40S
+make -j cuda-local ARCH="$ARCH" DEPTH=1024
+make target TRANSPORT=local SHARED=1
+sudo insmod target/mflashkv_target.ko shared="${CACHE_DEVICE:?}"
+sudo target/target_ctl query 0 1
+sudo "build/cuda-local/$ARCH/d1024/read" --local "$GPU" 0 1 "$BLOCK" output.bin
+sudo target/target_ctl stop 0
+sudo rmmod mflashkv_target
+```
+
+Close all links before STOP. It restores Linux polling. Controller reset and recovery from an abandoned queue are unsupported.
+
+### HIP
+
+#### Local NVMe
+
+HIP Local supports Exclusive mode with DRAM or HBM staging. Follow the [Exclusive setup](#examples) on the GPU host. The local-only build needs neither rocm-xio nor an RDMA NIC.
+
+```sh
+ARCH=gfx950  # select the architecture of your GPU
 make -j hip-local ARCH="$ARCH" DEPTH=256
+make target TRANSPORT=local
+sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
 sudo "build/hip-local/$ARCH/d256/read" --local "$GPU" 0 1 "$BLOCK" output.bin
 ```
 
-For GPU HBM on an AMD GPU, build with `make target-hbm-hip TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm_hip "$GPU" 0 1` and wait for `HBM READY`.
+For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` with a 4096-byte input file. With DRAM staging, closing a link makes its QID reusable once the queue resets successfully.
 
-### HIP
+For HBM staging, build with `make target-hbm-hip TRANSPORT=local` and load the module with `hbm=1`. Run `target/target_hbm_hip "$GPU" 0 1` in a separate terminal and wait for `HBM READY`. Use the same GPU for the owner and the local link. Close the link before [stopping the target](#restore-an-exclusive-ssd). Reinitialize the target before reusing an HBM QID. See [HIP memory requirements](API_IOLINK.md#hip).
+
+#### RoCE
 
 The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use the same remote verbs target as CUDA. The SSD host requires an `mlx5` NIC. On the initiator, the [HIP backend](https://github.com/MiniMax-AI/MFlashKV/pull/8) was tested with `mlx5` on hardware and `ionic` in emulation.
 
@@ -238,6 +274,6 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
    run_block build/ascend/write input.bin
    ```
 
-### Restore the SSD
+### Restore an exclusive SSD
 
 After the initiator exits, run `target/target_ctl stop 0` on the SSD host. Once STOP succeeds, wait for any HBM owner to exit, unload `mflashkv_target`, rebind the native NVMe driver and verify the device identity. If STOP fails, keep the module and its active memory in place, resolve the error and retry.

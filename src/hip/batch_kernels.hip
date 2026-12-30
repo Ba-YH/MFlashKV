@@ -1,17 +1,16 @@
-#include "mflashkv/hip.hpp"
+#include "link.hpp"
 #include "local.hpp"
-#include "local_host.hpp"
 #ifndef MFLASHKV_HIP_LOCAL_ONLY
 #include "batch.hpp"
 #endif
 #include <hip/hip_runtime.h>
 
-namespace mflashkv::hip {
+namespace mflashkv {
 namespace {
-__device__ bool submit(DeviceLink* q, const detail::Lanes& lanes, Operation op, const IoRequest* items, uint32_t n,
-                       IoStatus* results) {
+__device__ bool submit(DeviceLink* q, const detail::Lanes& lanes, Operation op, const IoRequest* items,
+                       uint32_t n, IoStatus* results) {
 #ifndef MFLASHKV_HIP_LOCAL_ONLY
-    if (q->transport == LinkTransport::RoCE)
+    if (q->remote.connection)
         return detail::submit_wave(q, lanes, op, items, n, results);
 #endif
     return detail::submit_local(q, lanes, op, items, n, results);
@@ -19,7 +18,7 @@ __device__ bool submit(DeviceLink* q, const detail::Lanes& lanes, Operation op, 
 __device__ detail::WaveResult complete(DeviceLink* q, const detail::Lanes& lanes, const SubmitState& wave,
                                        const IoRequest* items, IoStatus* results, uint32_t* seen) {
 #ifndef MFLASHKV_HIP_LOCAL_ONLY
-    if (q->transport == LinkTransport::RoCE)
+    if (q->remote.connection)
         return detail::finish_wave(q, lanes, wave, items, results, seen);
 #endif
     return detail::finish_local(q, lanes, wave, items, results, seen);
@@ -44,7 +43,7 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         b.results[i] = {code, 0, 0, 0};
 }
 
-__global__ void finish(const IoBatch* batches) {
+__global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* batches) {
     __shared__ uint32_t seen[(kQueueDepth + 31) / 32];
     __shared__ detail::Scratch scratch;
     const auto b = batches[blockIdx.x];
@@ -89,7 +88,7 @@ int launch_status(hipError_t e) {
 }
 } // namespace
 
-int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Operation op) {
+int submit_batches(const IoBatch* batches, uint32_t n, Stream stream, Operation op) {
     if (!n)
         return 0;
     if (!batches || (op != Operation::Read && op != Operation::Write))
@@ -98,13 +97,12 @@ int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Opera
     return launch_status(hipGetLastError());
 }
 
-int finish_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, ReadPolicy policy) {
+int finish_batches(const IoBatch* batches, uint32_t n, Stream stream, ReadPolicy policy) {
     if (!n)
         return 0;
     if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
         return -EINVAL;
-    // A local link copies 16 staging slots at once. RoCE-only processes keep one group of lanes.
-    finish<<<n, detail::local_links_used() ? detail::kFinishLanes : detail::kLanes, 0, stream>>>(batches);
+    finish<<<n, detail::kFinishThreads, 0, stream>>>(batches);
     return launch_status(hipGetLastError());
 }
-} // namespace mflashkv::hip
+} // namespace mflashkv

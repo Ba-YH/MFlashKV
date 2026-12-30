@@ -6,7 +6,7 @@ help:
 	@echo "make cuda-local                Build CUDA with local NVMe support only"
 	@echo "make lru-cuda                  Build the standalone CUDA PureLRU library"
 	@echo "make musa                      Build the MUSA library and read/write examples"
-	@echo "make target TRANSPORT=local    Build the CUDA SSD target without RDMA dependencies"
+	@echo "make target TRANSPORT=local    Build the CUDA and HIP SSD target without RDMA dependencies"
 	@echo "make ascend                    Build the Ascend library and read/write examples"
 	@echo "make hip XIO=ROCM_XIO_TREE     Build the AMD HIP library and read/write examples"
 	@echo "make hip-local                 Build HIP with local NVMe support only"
