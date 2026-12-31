@@ -180,8 +180,19 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, con
             if (success)
                 results[slot] = {IoCode::Success};
         };
+#ifdef MFLASHKV_LOCAL_BENCH
+        const auto before = completed;
+#endif
         if (!consume_cq(q, lanes, wave, seen, results, completed, errors, load, complete))
             return WaveResult::TransportError;
+#ifdef MFLASHKV_LOCAL_BENCH
+        if (completed == before) {
+            if (!lanes.rank)
+                ++q->empty_rounds;
+            if (q->backoff_ns)
+                __nanosleep(q->backoff_ns);
+        }
+#endif
     }
     if (!lanes.rank) {
         nvme_doorbell(q->remote.memory.cqdb.addr, q->state.nvme.cq_head);

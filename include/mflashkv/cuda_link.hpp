@@ -110,6 +110,10 @@ struct DeviceLink : IoLinkDevice {
     LinkStateDevice state{};
     LinkStatistics statistics{};
     LinkTransport transport = LinkTransport::RoCE;
+#ifdef MFLASHKV_LOCAL_BENCH
+    uint64_t empty_rounds = 0;
+    uint32_t backoff_ns = 0;
+#endif
 };
 
 enum class LinkLifecycle : uint32_t { Empty, Prepared, Ready, Closing, RecoveryRequired };

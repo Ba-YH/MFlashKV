@@ -10,3 +10,6 @@
 /target/target_hbm
 /runs/
 .DS_Store
+__pycache__/
+.ruff_cache/
+/bench/**/host.json
