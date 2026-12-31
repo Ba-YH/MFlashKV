@@ -1,4 +1,5 @@
 #pragma once
+#include "ascend_read.hpp"
 #include "batch.hpp"
 #include "urma_uapi.h"
 #include <acl/acl_rt.h>
@@ -14,12 +15,14 @@ struct LinkOptions {
     const char* source_eid = nullptr; // NPU source EID, in IPv6 text form
     uint64_t first_block = 0;
     uint64_t block_count = 0;         // zero selects the remainder of the namespace
-    uint32_t max_polls = 100000;      // stale NVMe CQ polls per wave
+    uint32_t max_polls = 100000;      // stale polls per wave, consecutive empty polls during refill
+    ReadOptions read{};
 };
 
 struct IoLink {
     IoLinkDevice* device = nullptr;   // store in IoBatch::link
     Connection* connection = nullptr;
+    const LinkStatus* status = nullptr; // device address, inspect after stream synchronization
     IoLink() = default;
     IoLink(const IoLink&) = delete;
     IoLink& operator=(const IoLink&) = delete;
@@ -32,6 +35,8 @@ struct IoLink {
 size_t link_storage_bytes();
 [[nodiscard]] int open_link(const LinkOptions&, const mflashkv_urma_endpoint&,
                             void* registered_link_storage, IoLink*);
+// Call only while the link is idle, after synchronizing all previous users.
+[[nodiscard]] int set_read_options(IoLink*, const ReadOptions&);
 // Complete device work and retire graph references before closing.
 // -EIO from close_link retains CPU URMA resources for a retry. If open_link
 // fails with link.connection set, use close_link to finish cleanup.

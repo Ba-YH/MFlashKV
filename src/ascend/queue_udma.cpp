@@ -10,8 +10,13 @@ namespace mflashkv::ascend {
 // One AIV owns the dedicated HCCP jetty from publication through retirement.
 class UdmaTransfers {
     __gm__ UdmaEndpoint& endpoint_;
+    static constexpr uint32_t fence = 1u << 3;
     static constexpr uint32_t completion = 1u << 5;
-    static constexpr uint32_t control_flags = 2u | (1u << 3) | completion;
+    static constexpr uint32_t control_flags = 2u | fence | completion;
+    // ACLSHMEM v1.9.1 udma_op_config_contract. A strong ordering point covers
+    // only preceding RO/SO work on this QP. The default NO domain is excluded.
+    static constexpr uint32_t relaxed = 0b101u;
+    static constexpr uint32_t strong = 0b110u;
 
     __aicore__ void prepare(uint32_t head, bool write, unsigned region, unsigned offset,
                              __gm__ void* local, unsigned bytes, uint32_t flags) {
@@ -33,7 +38,7 @@ class UdmaTransfers {
     }
 
     // Only the last WQE requests a completion. A successful checkpoint retires the group.
-    __aicore__ bool submit_and_wait(uint32_t head) {
+    __aicore__ bool submit_and_wait(uint32_t head, bool check_tail = false) {
         auto& q = endpoint_.queue;
         q.head = head;
         dcci_cacheline((GM_ADDR)&q.head);
@@ -46,7 +51,8 @@ class UdmaTransfers {
             const uint32_t word = cqe[0];
             if (((word >> 2) & 1) == ((tail / q.cq_depth) & 1))
                 continue;
-            if (word >> 16)
+            // entry_idx is the low 16 bits of the next WQEBB producer index.
+            if (word >> 16 || (check_tail && uint16_t(cqe[1]) != uint16_t(head)))
                 return false;
             q.tail = tail + 1;
             st_dev(q.tail & 0xffffff, (__gm__ uint32_t*)q.cqdb, 0);
@@ -73,25 +79,78 @@ class UdmaTransfers {
 
   public:
     __aicore__ explicit UdmaTransfers(__gm__ UdmaEndpoint& endpoint) : endpoint_(endpoint) {}
+    __aicore__ void backoff(uint32_t cycles) {
+        const uint64_t start = AscendC::GetSystemCycle();
+        while (AscendC::GetSystemCycle() - start < cycles) {
+        }
+    }
+
+    __aicore__ bool publish_chain(__gm__ Link* l, unsigned n, unsigned first) {
+        uint32_t head = endpoint_.queue.head;
+        const unsigned bytes = sizeof(nvme::Command);
+        prepare(head++, true, MFLASHKV_URMA_SQ, l->tail * bytes, l->staging, first * bytes, relaxed);
+        if (n > first)
+            prepare(head++, true, MFLASHKV_URMA_SQ, 0, l->staging + first, (n - first) * bytes, relaxed);
+        const unsigned last = nvme::ring_advance(l->tail, n - 1, depth);
+        const uint32_t expected = (uint32_t(l->staging[n - 1].cid) << 16) | nvme::kRead;
+        auto* word = (__gm__ volatile uint32_t*)&l->ordering_word;
+        *word = ~expected;
+        prepare(head++, false, MFLASHKV_URMA_SQ, last * bytes, &l->ordering_word, 4, strong | fence);
+        prepare(head++, true, MFLASHKV_URMA_SQDB, 0, &l->doorbell.value, 4, strong | fence | completion);
+        // Both SQ pieces originate in the same contiguous staging array.
+        dcci_cachelines((GM_ADDR)l->staging, n * bytes - 1);
+        dcci_cacheline((GM_ADDR)&l->ordering_word);
+        dcci_cacheline((GM_ADDR)&l->doorbell);
+        const auto& q = endpoint_.queue;
+        const unsigned posted = n == first ? 3 : 4;
+        for (unsigned i = 0; i < posted; ++i)
+            dcci_cacheline((GM_ADDR)(q.sq + ((head - posted + i) % q.sq_depth) * 64));
+        if (!submit_and_wait(head, true))
+            return false;
+        dcci_cacheline((GM_ADDR)&l->ordering_word);
+        // Fail closed on stale SQ contents. A failed chain may already have
+        // rung the doorbell, so the protocol must never retry it on this link.
+        return *word == expected;
+    }
     __aicore__ bool write_page(unsigned slot, uintptr_t address) {
         return transfer(true, MFLASHKV_URMA_DATA, slot * page_bytes, (__gm__ void*)address, page_bytes);
     }
-    __aicore__ bool read_pages(__gm__ const Request* requests, const uint16_t* slots, unsigned n) {
-        if (!n)
-            return true;
-        if (n == 1)
-            return transfer(false, MFLASHKV_URMA_DATA, slots[0] * page_bytes, requests[slots[0]].address,
-                            page_bytes);
-        const uint32_t head = endpoint_.queue.head;
-        for (unsigned i = 0; i < n; ++i) {
-            const unsigned slot = slots[i];
-            prepare(head + i, false, MFLASHKV_URMA_DATA, slot * page_bytes, requests[slot].address,
-                    page_bytes, i + 1 == n ? completion : 0);
+    // A group can carry at most one extra operation, either a snapshot or an acknowledgement.
+    __aicore__ bool read_pages(__gm__ Link* l, __gm__ const Request* requests, const uint16_t* slots,
+                               unsigned n, bool refill, unsigned next_cq, bool ack) {
+        const bool extra = next_cq || ack;
+        if (n == 1 && !extra) {
+            const unsigned slot = slots[0];
+            const unsigned index = refill ? l->slot_request[slot] : slot;
+            return transfer(false, MFLASHKV_URMA_DATA, slot * page_bytes, requests[index].address, page_bytes);
         }
+        uint32_t head = endpoint_.queue.head;
+        for (unsigned i = 0; i < n;) {
+            const unsigned slot = slots[i];
+            const unsigned index = refill ? l->slot_request[slot] : slot;
+            auto* dst = requests[index].address;
+            unsigned run = 1;
+            if (l->read.merge_pages) {
+                while (i + run < n && slots[i + run] == slot + run) {
+                    const unsigned next = refill ? l->slot_request[slot + run] : slot + run;
+                    if (uintptr_t(requests[next].address) != uintptr_t(dst) + run * page_bytes)
+                        break;
+                    ++run;
+                }
+            }
+            i += run;
+            const uint32_t flags = ack ? relaxed : (i == n && !extra ? completion : 0);
+            prepare(head++, false, MFLASHKV_URMA_DATA, slot * page_bytes, dst, run * page_bytes, flags);
+        }
+        if (next_cq)
+            prepare(head++, false, MFLASHKV_URMA_CQ, l->head * sizeof(nvme::Completion), l->snapshot,
+                    next_cq * sizeof(nvme::Completion), completion);
+        else if (ack)
+            prepare(head++, true, MFLASHKV_URMA_CQDB, 0, &l->doorbell.value, 4, strong | fence | completion);
         // Clean this AIV's WQEs and destination lines before DMA, then discard
         // cached data after completion. The pages may span separate allocations.
         dcci_entire_cache();
-        if (!submit_and_wait(head + n))
+        if (!submit_and_wait(head, extra || l->read.merge_pages))
             return false;
         dcci_entire_cache();
         return true;
@@ -116,13 +175,28 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void udma_submit_
     auto* dev = static_cast<__gm__ DeviceLink*>(b.link);
     UdmaTransfers xfer(dev->endpoint);
     const uint32_t n = *b.requests.count;
+    if (n && op == nvme::kRead && dev->link.read.collect_stats) {
+        auto& stats = dev->link.status;
+        // Save the initial counters across the submit/finish kernel boundary.
+        stats.udma_wqes = dev->endpoint.queue.head;
+        stats.udma_waits = dev->endpoint.queue.tail;
+        stats.early_refill_pages = 0;
+        stats.cq_polls = stats.empty_polls = stats.cq_entries = 0;
+    }
     protocol::submit(xfer, &dev->link, b.requests.items, b.results, n, b.requests.capacity, op);
 }
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void udma_finish_kernel(GM_ADDR batches) {
     const auto& b = ((__gm__ const IoBatch*)batches)[AscendC::GetBlockIdx()];
     auto* dev = static_cast<__gm__ DeviceLink*>(b.link);
     UdmaTransfers xfer(dev->endpoint);
+    const bool collect = dev->link.count && dev->link.opcode == nvme::kRead && dev->link.read.collect_stats;
     protocol::finish(xfer, &dev->link, b.requests.items, b.results, dev->max_polls);
+    if (collect) {
+        auto& stats = dev->link.status;
+        // Each WQE occupies one WQEBB. Each successful group consumes one CQE.
+        stats.udma_wqes = dev->endpoint.queue.head - stats.udma_wqes;
+        stats.udma_waits = dev->endpoint.queue.tail - stats.udma_waits;
+    }
 }
 
 // Use the same registered Bisheng symbol as a kernel launch expression. The

@@ -119,8 +119,9 @@ int open_npu(Connection& c, unsigned physical_device, const HccpDevEidInfo& sour
     QpCreateAttr qp{};
     qp.scqHandle = qp.rcqHandle = qp.srqHandle = c.npu_cq;
     qp.rqDepth = shm::UDMA_RQ_DEPTH_DEFAULT;
-    // A full NVMe wave uses at most depth - 1 one-block payload WQEs.
+    // Up to 255 single-block payload WQEs plus one CQ read or doorbell.
     static_assert(shm::UDMA_SQ_DEPTH_DEFAULT >= depth);
+    static_assert(shm::UDMA_SQ_DEPTH_DEFAULT * shm::UDMA_MAX_SQE_BB_NUM > depth);
     qp.sqDepth = shm::UDMA_SQ_DEPTH_DEFAULT;
     qp.transportMode = CONN_RM;
     qp.ub.mode = JETTY_MODE_USER_CTL_NORMAL;
@@ -215,7 +216,8 @@ int open_link(const LinkOptions& options, const mflashkv_urma_endpoint& wire,
               void* storage, IoLink* out)
 {
     if (!out || out->connection || !storage || reinterpret_cast<uintptr_t>(storage) % alignof(DeviceLink) ||
-        !options.cpu_device || !options.source_eid || !options.max_polls)
+        !options.cpu_device || !options.source_eid || !options.max_polls ||
+        options.read.refill_threshold >= depth || options.read.probe_entries >= depth)
         return -EINVAL;
     DeviceLink image{};
     int rc = initialize_udma_link(image.link, image.endpoint, wire, options.first_block, options.block_count);
@@ -236,6 +238,7 @@ int open_link(const LinkOptions& options, const mflashkv_urma_endpoint& wire,
     if (!rc)
         rc = import_target(*c, source, image.endpoint.tpn);
     image.max_polls = options.max_polls;
+    image.link.read = options.read;
     if (!rc && aclrtMemcpy(storage, sizeof(image), &image, sizeof(image), ACL_MEMCPY_HOST_TO_DEVICE))
         rc = -EIO;
     if (rc) {
@@ -243,7 +246,17 @@ int open_link(const LinkOptions& options, const mflashkv_urma_endpoint& wire,
         return cleanup ? cleanup : rc;
     }
     out->device = static_cast<DeviceLink*>(storage);
+    out->status = &static_cast<DeviceLink*>(storage)->link.status;
     return 0;
+}
+
+int set_read_options(IoLink* link, const ReadOptions& read)
+{
+    if (!link || !link->connection || !link->device || read.refill_threshold >= depth ||
+        read.probe_entries >= depth)
+        return -EINVAL;
+    auto* dst = &static_cast<DeviceLink*>(link->device)->link.read;
+    return aclrtMemcpy(dst, sizeof(*dst), &read, sizeof(read), ACL_MEMCPY_HOST_TO_DEVICE) ? -EIO : 0;
 }
 
 int close_link(IoLink* link)
@@ -256,6 +269,7 @@ int close_link(IoLink* link)
     if (c->process_exit_required)
         return kProcessExitRequired;
     link->device = nullptr;
+    link->status = nullptr;
     // HCCP can consume its handle even when the underlying destroy fails.
     // Stop here on error: dependencies and memory stay live until process exit.
     if ((c->imported && RaCtxQpUnimport(c->ra, c->imported)) ||

@@ -1,4 +1,5 @@
 #pragma once
+#include "mflashkv/ascend_read.hpp"
 #include "mflashkv/batch.hpp"
 #include "mflashkv/nvme.hpp"
 
@@ -22,11 +23,16 @@ struct Geometry {
 struct Link {
     Geometry geometry;
     uint32_t tail, head, phase, next_cid;
-    uint32_t batch_count, count, base_cid, opcode, fault;
+    uint32_t batch_count, count, base_cid, opcode;
+    alignas(64) LinkStatus status;
     alignas(64) nvme::Command staging[depth];
     alignas(64) nvme::Completion snapshot[depth];
     Doorbell doorbell;
     alignas(64) uint32_t ordering_word;
+    // Only streaming reads can replace a slot while other commands are outstanding.
+    alignas(64) uint32_t slot_request[depth];
+    uint16_t slot_cid[depth];
+    alignas(64) ReadOptions read;
 };
 int initialize_link(Link& image, const Geometry& geometry, uint16_t first_cid = 0);
 } // namespace mflashkv::ascend
