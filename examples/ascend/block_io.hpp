@@ -1,31 +1,7 @@
 #pragma once
-#include "mflashkv/ascend.hpp"
-#include "shmem.h"
-#include <acl/acl.h>
-#include <charconv>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <stdexcept>
-#include <string>
+#include "runtime.hpp"
 
 namespace {
-
-void check(int rc, const char* action)
-{
-    if (rc) throw std::runtime_error(std::string(action) + ": " + std::to_string(rc));
-}
-
-uint64_t parse_block(const char* text)
-{
-    uint64_t block;
-    const char* end = text + std::strlen(text);
-    const auto parsed = std::from_chars(text, end, block);
-    if (parsed.ec != std::errc{} || parsed.ptr != end)
-        throw std::runtime_error("BLOCK must be an unsigned decimal block number");
-    return block;
-}
 
 struct BatchStorage {
     mflashkv::IoBatch batch;
@@ -65,12 +41,17 @@ void transfer(mflashkv::Operation operation, char** args, uint64_t block, void* 
     check(ascend::submit_batches(&device->batch, 1, stream, operation), "submit");
     check(ascend::finish_batches(&device->batch, 1, stream), "finish");
     check(aclrtSynchronizeStream(stream), "wait for I/O");
+    ascend::LinkStatus info{};
+    check(aclrtMemcpy(&info, sizeof(info), link.status, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST),
+          "download link status");
     check(ascend::close_link(&link), "close link");
     check(aclrtMemcpy(&host, sizeof(host), device, sizeof(host), ACL_MEMCPY_DEVICE_TO_HOST), "download result");
     if (host.result.code != IoCode::Success)
         throw std::runtime_error("I/O failed: code=" + std::to_string(unsigned(host.result.code)) +
                                  " sct=" + std::to_string(host.result.nvme_sct) +
                                  " sc=" + std::to_string(host.result.nvme_sc));
+    if (info.fault)
+        throw std::runtime_error("link fault after I/O");
     if (operation == Operation::Read) {
         std::ofstream output(file, std::ios::binary);
         output.write(reinterpret_cast<const char*>(host.page), sizeof(host.page));
@@ -86,50 +67,9 @@ try {
         return 2;
     }
     const uint64_t block = parse_block(argv[8]);
-    int rank = std::stoi(argv[1]);
-    if (rank != 0 && rank != 1) throw std::runtime_error("rank must be 0 or 1");
-    check(aclInit(nullptr), "initialize ACL");
-    check(aclrtSetDevice(std::stoi(argv[2])), "set device");
-    aclrtStream stream;
-    check(aclrtCreateStream(&stream), "create stream");
-
-    aclshmemx_uniqueid_t id{};
-    aclshmemx_init_attr_t attr{};
-    attr.my_pe = rank;
-    attr.n_pes = 2;
-    attr.local_mem_size = 16u << 20;
-    attr.comm_args = &id;
-    if (std::strlen(argv[3]) >= sizeof(attr.ip_port)) throw std::runtime_error("bootstrap URI too long");
-    std::strcpy(attr.ip_port, argv[3]);
-    attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_UDMA;
-    check(aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr), "initialize ACLSHMEM");
-
-    void* storage = aclshmem_malloc(mflashkv::ascend::link_storage_bytes());
-    auto* device = static_cast<BatchStorage*>(aclshmem_malloc(sizeof(BatchStorage)));
-    if (!storage || !device) {
-        std::fprintf(stderr, "cannot allocate symmetric HBM\n");
-        aclshmem_global_exit(1);
-        std::_Exit(1);
-    }
-    aclshmem_barrier_all();
-    if (rank == 0) {
-        try {
-            transfer(operation, argv + 4, block, storage, device, stream);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "%s\n", e.what());
-            // An interrupted transfer may still own the pages. Terminate both
-            // ranks without freeing symmetric memory underneath that queue.
-            aclshmem_global_exit(1);
-            std::_Exit(1);
-        }
-    }
-    aclshmem_barrier_all();
-    aclshmem_free(device);
-    aclshmem_free(storage);
-    check(aclshmem_finalize(), "finalize ACLSHMEM");
-    check(aclrtDestroyStream(stream), "destroy stream");
-    check(aclFinalize(), "finalize ACL");
-    return 0;
+    return run_symmetric<BatchStorage>(argv, [&](void* storage, BatchStorage* device, aclrtStream stream) {
+        transfer(operation, argv + 4, block, storage, device, stream);
+    });
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

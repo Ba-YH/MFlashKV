@@ -204,9 +204,11 @@ The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples u
 
 ### Ascend
 
+This fork adds an experimental [A5 + URMA batch read guide (中文)](docs/ascend-read.md) and a [read-only comparison tool](examples/ascend/read_batch.cc). The new optimizations default to off and await validation on A5. The [H100 experiments](bench/README.md) have separate results.
+
 The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) examples use AIV/UDMA and a DRAM-backed target on the same host. They run two ACLSHMEM ranks on distinct ACL device ordinals. Rank 0 (`DEVICE`) owns the link. Rank 1 (`PEER_DEVICE`) participates in symmetric allocation and runtime setup and teardown.
 
-1. In Bash, load CANN and build `libmflashkv_ascend.so`, `read` and `write` in `build/ascend/`. Use ACLSHMEM headers from the source revision used to build the installed library. The build has been verified with CANN 9.2.0 and HCCP headers from hcomm 9.2.2.
+1. In Bash, load CANN and build `libmflashkv_ascend.so`, `read`, `write` and `read_batch` in `build/ascend/`. Use ACLSHMEM headers from the source revision used to build the installed library. The upstream build used CANN 9.2.0 and HCCP headers from hcomm 9.2.2.
 
    ```bash
    source /path/to/cann/set_env.sh

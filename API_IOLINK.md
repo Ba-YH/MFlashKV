@@ -146,6 +146,16 @@ MUSA supports RoCE with DRAM staging. Set `link_options.backend.max_polls` to bo
 2. Allocate `ascend::link_storage_bytes()` of 64-byte-aligned registered symmetric HBM per link. Pass the storage, exported endpoint, local device/EID options and an empty `ascend::IoLink` to `ascend::open_link`. A zero `block_count` selects the rest of the namespace starting at `first_block`.
 3. Use a registered symmetric HBM page for each request and set `lkey` to zero. The link supplies the transport credentials. Descriptors, counts and results must be NPU-accessible.
 
+Rebuild Ascend callers with this fork's headers and library together. The host handles and private device layout have changed. The target endpoint ABI is unchanged.
+
+### Experimental reads
+
+Set `LinkOptions::read` before opening a link. To change modes on an idle link, synchronize all streams and graph replays using it, then check the return value of `ascend::set_read_options(&link, options)`. Passing `{}` restores the default wave scheduler. Writes keep the original protocol. See [ReadOptions](include/mflashkv/ascend_read.hpp) and the [A5 comparison guide](docs/ascend-read.md).
+
+- Enable `merge_pages` only if every contiguous run of destination pages belongs to a single registered HBM allocation. Leave it off for adjacent addresses that span registrations.
+- `probe_entries` and `refill_threshold` accept 0 through 255. Zero disables the corresponding option. For continuous refill above 255 requests, `max_polls` counts consecutive empty polls, resetting on progress.
+- `chain_submit` and `tail_ack` depend on ordering across UDMA reads, writes and NVMe MMIO. Confirm support on the target platform before relying on them.
+
 ### Execution and completion
 
 ```cpp
@@ -159,6 +169,8 @@ int read_ascend(const mflashkv::IoBatch* batches, uint32_t n, aclrtStream stream
 Use one ordered ACL stream for the pair. One AIV worker drives each link. Finish reads NVMe CQ snapshots and fetches the pages of successful commands as a group. Each request keeps its own destination address. The worker publishes `Success` once the group completes and its data is visible. `LinkOptions::max_polls` bounds stale NVMe CQ polls per wave. Use `aclrtSynchronizeStream` to wait for an ordinary stream run.
 
 ### Cleanup and diagnostics
+
+After synchronization, use `aclrtMemcpy` with `ACL_MEMCPY_DEVICE_TO_HOST` to copy `sizeof(ascend::LinkStatus)` from `link.status` before closing the link. Check `fault` even when all individual reads succeeded. The final CQ doorbell may have failed. A nonzero fault is sticky, so retire the link and reinitialize the target before reuse. With `collect_stats`, counters are valid for a successful nonempty read until the next submission.
 
 Retire stream and graph users before calling `ascend::close_link`. After a successful close, release the symmetric allocations and runtime. Each new link starts from the initial NVMe queue state. Stop and reinitialize the target and export a fresh endpoint before reconnecting to a previously used queue.
 

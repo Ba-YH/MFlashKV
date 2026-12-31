@@ -24,4 +24,10 @@ CUDA, HIP and MUSA share the GPU API and target memory descriptors. Each backend
 | Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv](include/mflashkv/io.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
 
+### Ascend read scheduling
+
+The default scheduler reserves one of 256 SQ entries and drains each wave before submitting the next. With [experimental refill](docs/ascend-read.md), the first 255 reads establish a slot-to-request map. Each accepted NVMe completion frees at most one SQ entry. The AIV waits for successful pages to arrive in HBM and returns CQ credits before reusing those slots. It submits at most as many commands as it retired. A threshold groups these submissions, and draining the last outstanding command also triggers a refill.
+
+Each reused slot advances its CID by 255. The valid CID range has 65,535 values, so the distance from the batch base modulo 255 still identifies the slot after wrap. The worker checks the full current CID and a per-slot completion bit to reject stale or duplicate entries. CQ snapshots stop at the phase boundary. An NVMe error stops new submissions and drains outstanding work. A transport error faults the link.
+
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).

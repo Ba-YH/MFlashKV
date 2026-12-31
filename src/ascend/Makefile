@@ -14,11 +14,11 @@ DEV_INC := -I$(SHMEM_SRC)/src/device -I$(SHMEM_SRC)/src/device_simt \
 LIBS := -L$(CANN)/lib64 -L$(SHMEM_PREFIX)/lib -lshmem -lascendcl -lruntime -lra -lurma
 LIB := $(BUILD)/libmflashkv_ascend.so
 HOST_OBJ := $(addprefix $(BUILD)/,queue_host.o urma_host.o link.o)
-PUBLIC := $(addprefix $(ROOT)/include/mflashkv/,ascend.hpp batch.hpp nvme.hpp urma_uapi.h target_uapi.h)
+PUBLIC := $(addprefix $(ROOT)/include/mflashkv/,ascend.hpp ascend_read.hpp batch.hpp nvme.hpp urma_uapi.h target_uapi.h)
 EXAMPLES := $(ROOT)/examples/ascend
 
 .PHONY: all check-deps
-all: $(LIB) $(BUILD)/read $(BUILD)/write
+all: $(LIB) $(BUILD)/read $(BUILD)/write $(BUILD)/read_batch
 
 check-deps:
 	@check() { test -f "$$2" || { printf 'Missing %s; check %s\n' "$$2" "$$1" >&2; exit 1; }; }; \
@@ -43,5 +43,5 @@ $(BUILD)/%.o: %.cc queue.hpp udma.hpp $(PUBLIC) | $(BUILD)
 $(LIB): $(BUILD)/queue_udma.o $(HOST_OBJ)
 	$(BISHENG) -shared --cce-fatobj-link $(ARCH) $^ $(LIBS) -o $@
 
-$(BUILD)/%: $(EXAMPLES)/%.cc $(EXAMPLES)/block_io.hpp $(LIB)
+$(BUILD)/%: $(EXAMPLES)/%.cc $(EXAMPLES)/block_io.hpp $(EXAMPLES)/runtime.hpp $(LIB)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -L$(BUILD) -lmflashkv_ascend $(LIBS) -Wl,-rpath,'$$ORIGIN' -o $@
