@@ -11,3 +11,6 @@
 /target/nvme_queue.generated.h
 /runs/
 .DS_Store
+__pycache__/
+.ruff_cache/
+/bench/**/host.json
