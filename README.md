@@ -204,7 +204,7 @@ The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples u
 
 ### Ascend
 
-This fork adds an experimental [A5 + URMA batch read guide (中文)](docs/ascend-read.md) and a [read-only comparison tool](examples/ascend/read_batch.cc). The new optimizations default to off and await validation on A5. The [H100 experiments](bench/README.md) have separate results.
+To evaluate this fork's experimental read optimizations, follow the [A5 agent validation plan (中文)](docs/ascend-agent.md). It uses the [A5 + URMA setup guide (中文)](docs/ascend-read.md) and the [read-only comparison tool](examples/ascend/read_batch.cc). The optimizations default to off and await validation on A5. The [H100 experiments](bench/README.md) have separate results.
 
 The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) examples use AIV/UDMA and a DRAM-backed target on the same host. They run two ACLSHMEM ranks on distinct ACL device ordinals. Rank 0 (`DEVICE`) owns the link. Rank 1 (`PEER_DEVICE`) participates in symmetric allocation and runtime setup and teardown.
 
